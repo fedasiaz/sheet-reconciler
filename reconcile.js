@@ -53,11 +53,25 @@ function parseArgs(argv) {
   return args;
 }
 
+function fixMojibake(value) {
+  if (typeof value !== 'string') return value;
+  if (!/[ÐÑ][\x80-\xBF\u0080-\u00FF]/.test(value)) return value;
+  try {
+    const fixed = Buffer.from(value, 'latin1').toString('utf8');
+    if (/[а-яА-ЯёЁ]/.test(fixed) && !fixed.includes('\uFFFD')) {
+      return fixed;
+    }
+  } catch {
+    // ignore invalid sequence
+  }
+  return value;
+}
+
 function parsePrice(raw) {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   if (raw == null) return null;
 
-  let s = String(raw)
+  let s = fixMojibake(String(raw))
     .replace(/[\u00A0\u202F]/g, ' ')
     .replace(/[₽$€£¥₹]/g, '')
     .replace(/\b(USD|EUR|RUB|RUR)\b/gi, '')
@@ -93,11 +107,38 @@ function parsePrice(raw) {
 
 function normalizeSku(raw) {
   if (raw == null) return '';
-  return String(raw).trim().toUpperCase().replace(/\s+/g, '');
+  return fixMojibake(String(raw))
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+const SUMMARY_TOKENS = new Set([
+  'total',
+  'subtotal',
+  'grand total',
+  'grand-total',
+  'итого',
+  'итог',
+  'всего',
+  'summary',
+]);
+
+function isSummaryRow(sku, name) {
+  const s = fixMojibake(String(sku || '')).trim().toLowerCase().replace(/\s+/g, ' ');
+  const n = fixMojibake(String(name || '')).trim().toLowerCase().replace(/\s+/g, ' ');
+
+  if (SUMMARY_TOKENS.has(s)) return true;
+  if (!s && SUMMARY_TOKENS.has(n)) return true;
+  if (/^(total|subtotal|grand[\s-]?total|итого|итог|всего|summary)([\s:.-]|$)/.test(s)) return true;
+  if (!s && /^(total|subtotal|grand[\s-]?total|итого|итог|всего|summary)([\s:.-]|$)/.test(n)) return true;
+  return false;
 }
 
 function scoreHeaderRow(row) {
-  const cells = row.map((c) => String(c ?? '').trim().toLowerCase());
+  const cells = row.map((c) => fixMojibake(String(c ?? '')).trim().toLowerCase());
   const nonEmpty = cells.filter(Boolean).length;
   if (nonEmpty < 2) return -1;
   let score = nonEmpty;
@@ -106,6 +147,15 @@ function scoreHeaderRow(row) {
     if (hints.some((h) => c.includes(h))) score += 3;
   }
   return score;
+}
+
+function readWorkbookSmart(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.csv') {
+    const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    return XLSX.read(text, { type: 'string', raw: false });
+  }
+  return XLSX.readFile(filePath, { raw: false });
 }
 
 function parseSingleWorksheet(ws, name) {
@@ -122,13 +172,18 @@ function parseSingleWorksheet(ws, name) {
     }
   }
 
-  const headers = (matrix[headerIdx] || []).map((h, idx) => String(h || `col_${idx}`).trim());
+  const headers = (matrix[headerIdx] || []).map((h, idx) =>
+    fixMojibake(String(h || `col_${idx}`)).trim()
+  );
   const dataRows = [];
   for (let r = headerIdx + 1; r < matrix.length; r++) {
     const rowArr = matrix[r];
     if (!rowArr.some((v) => String(v ?? '').trim() !== '')) continue;
     const obj = {};
-    headers.forEach((h, c) => { obj[h] = rowArr[c] ?? ''; });
+    headers.forEach((h, c) => {
+      const val = rowArr[c] ?? '';
+      obj[h] = typeof val === 'string' ? fixMojibake(val) : val;
+    });
     dataRows.push(obj);
   }
 
@@ -142,7 +197,7 @@ function parseSingleWorksheet(ws, name) {
 }
 
 function readSheetRows(filePath, preferredSheet = '', allSheets = false) {
-  const wb = XLSX.readFile(filePath, { raw: false });
+  const wb = readWorkbookSmart(filePath);
   const sheetNames = preferredSheet && wb.SheetNames.includes(preferredSheet)
     ? [preferredSheet]
     : wb.SheetNames;
@@ -269,12 +324,20 @@ async function main() {
   console.log(`Supplier mapping (${mappingSource}):`, supplierMapping);
 
   const catalogBySku = new Map();
+  let summaryRowsSkipped = 0;
+
   for (const row of catalogData.rows) {
-    const sku = normalizeSku(row[catalogMap.sku]);
+    const rawSku = String(row[catalogMap.sku] ?? '').trim();
+    const name = String(row[catalogMap.name] ?? '').trim();
+    if (isSummaryRow(rawSku, name)) {
+      summaryRowsSkipped++;
+      continue;
+    }
+    const sku = normalizeSku(rawSku);
     if (!sku) continue;
     catalogBySku.set(sku, {
       sku,
-      name: String(row[catalogMap.name] ?? '').trim(),
+      name,
       price: parsePrice(row[catalogMap.price]),
     });
   }
@@ -289,7 +352,13 @@ async function main() {
   const matchedCatalogSkus = new Set();
 
   for (const row of supplierData.rows) {
-    const sku = normalizeSku(row[supplierMapping.sku]);
+    const rawSku = String(row[supplierMapping.sku] ?? '').trim();
+    const name = String(row[supplierMapping.name] ?? '').trim();
+    if (isSummaryRow(rawSku, name)) {
+      summaryRowsSkipped++;
+      continue;
+    }
+    const sku = normalizeSku(rawSku);
     if (!sku) continue;
     if (seenSkus.has(sku)) {
       duplicatesRemoved++;
@@ -297,7 +366,6 @@ async function main() {
     }
     seenSkus.add(sku);
 
-    const name = String(row[supplierMapping.name] ?? '').trim();
     const supplierPrice = parsePrice(row[supplierMapping.price]);
     if (supplierPrice == null) invalidSupplierPrices++;
 
@@ -358,6 +426,7 @@ async function main() {
     Missing_In_Supplier: missingInSupplier,
   });
 
+  console.log(`Summary rows skipped: ${summaryRowsSkipped}`);
   console.log(`Duplicates removed: ${duplicatesRemoved}`);
   console.log(`Invalid/missing supplier prices: ${invalidSupplierPrices}`);
   console.log(`Price changes: ${priceChanges.length} (min diff: ${args.minDiffPct}%)`);
