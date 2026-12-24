@@ -3,3 +3,5 @@ node_modules/
 result.xlsx
 *.tmp
 *.xlsx
+*_result.xlsx
+chery_*.xlsx
