@@ -1,0 +1,345 @@
+import fs from 'fs';
+import path from 'path';
+import XLSX from 'xlsx';
+
+const OVERRIDE_KEYS = new Set([
+  'GEMINI_API_KEY',
+  'LLM_API_KEY',
+  'LLM_BASE_URL',
+  'LLM_MODEL',
+]);
+
+function loadDotEnv(envPath = '.env') {
+  if (!fs.existsSync(envPath)) return;
+  const raw = fs.readFileSync(envPath, 'utf8').replace(/^\uFEFF/, '');
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (OVERRIDE_KEYS.has(key) || !process.env[key] || !process.env[key].trim()) {
+      process.env[key] = val;
+    }
+  }
+}
+
+function parseArgs(argv) {
+  const args = {
+    catalog: 'catalog.csv',
+    supplier: 'supplier_dirty.csv',
+    out: 'result.xlsx',
+    sheet: '',
+    minDiffPct: 15,
+  };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    const next = argv[i + 1];
+    if (a === '--catalog' && next) { args.catalog = next; i++; }
+    else if (a === '--supplier' && next) { args.supplier = next; i++; }
+    else if (a === '--out' && next) { args.out = next; i++; }
+    else if (a === '--sheet' && next) { args.sheet = next; i++; }
+    else if (a === '--min-diff-pct' && next) { args.minDiffPct = Number(next) || 0; i++; }
+  }
+  return args;
+}
+
+function parsePrice(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (raw == null) return null;
+
+  let s = String(raw)
+    .replace(/[\u00A0\u202F]/g, ' ')
+    .replace(/[₽$€£¥₹]/g, '')
+    .replace(/\b(USD|EUR|RUB|RUR)\b/gi, '')
+    .trim();
+
+  if (!s) return null;
+
+  // Keep only digits, separators, and minus
+  s = s.replace(/[^0-9.,-]/g, '');
+  if (!s || s === '-' || s === '.' || s === ',') return null;
+
+  const hasDot = s.includes('.');
+  const hasComma = s.includes(',');
+
+  if (hasDot && hasComma) {
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+      s = s.replace(/\./g, '').replace(',', '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    const parts = s.split(',');
+    if (parts.length === 2 && parts[1].length > 0 && parts[1].length <= 2) {
+      s = parts[0].replace(/\s+/g, '') + '.' + parts[1];
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  }
+
+  s = s.replace(/\s+/g, '');
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeSku(raw) {
+  if (raw == null) return '';
+  return String(raw).trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function scoreHeaderRow(row) {
+  const cells = row.map((c) => String(c ?? '').trim().toLowerCase());
+  const nonEmpty = cells.filter(Boolean).length;
+  if (nonEmpty < 2) return -1;
+  let score = nonEmpty;
+  const hints = ['sku', 'art', 'арт', 'code', 'код', 'name', 'desc', 'наим', 'товар', 'price', 'cost', 'цена', 'прайс'];
+  for (const c of cells) {
+    if (hints.some((h) => c.includes(h))) score += 3;
+  }
+  return score;
+}
+
+function readSheetRows(filePath, preferredSheet = '') {
+  const wb = XLSX.readFile(filePath, { raw: false });
+  const sheetNames = preferredSheet && wb.SheetNames.includes(preferredSheet)
+    ? [preferredSheet]
+    : wb.SheetNames;
+
+  let best = { sheetName: sheetNames[0], headerRowIndex: 0, headers: [], rows: [], score: -1 };
+
+  for (const name of sheetNames) {
+    const ws = wb.Sheets[name];
+    const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    const scanLimit = Math.min(matrix.length, 25);
+
+    let headerIdx = 0;
+    let bestRowScore = -1;
+    for (let i = 0; i < scanLimit; i++) {
+      const sc = scoreHeaderRow(matrix[i]);
+      if (sc > bestRowScore) {
+        bestRowScore = sc;
+        headerIdx = i;
+      }
+    }
+
+    const headers = matrix[headerIdx].map((h, idx) => String(h || `col_${idx}`).trim());
+    const dataRows = [];
+    for (let r = headerIdx + 1; r < matrix.length; r++) {
+      const rowArr = matrix[r];
+      if (!rowArr.some((v) => String(v ?? '').trim() !== '')) continue;
+      const obj = {};
+      headers.forEach((h, c) => { obj[h] = rowArr[c] ?? ''; });
+      dataRows.push(obj);
+    }
+
+    const totalScore = bestRowScore + Math.min(dataRows.length, 50) * 0.1;
+    if (totalScore > best.score) {
+      best = {
+        sheetName: name,
+        headerRowIndex: headerIdx,
+        headers,
+        rows: dataRows,
+        score: totalScore,
+      };
+    }
+  }
+
+  return best;
+}
+
+function heuristicMap(headers) {
+  const find = (patterns) =>
+    headers.find((h) => patterns.some((p) => h.toLowerCase().includes(p))) || headers[0] || '';
+  return {
+    sku: find(['sku', 'арт', 'art', 'code', 'id', 'vendor']),
+    name: find(['name', 'title', 'desc', 'наим', 'товар', 'item']),
+    price: find(['price', 'cost', 'цена', 'amount', 'usd', 'rub']),
+  };
+}
+
+async function mapColumnsWithLlm(headers, sampleRows) {
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.LLM_API_KEY || '').trim();
+  if (!apiKey) throw new Error('Missing GEMINI_API_KEY / LLM_API_KEY');
+
+  const baseUrl = (
+    process.env.LLM_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai'
+  ).replace(/\/+$/, '');
+  const model = (process.env.LLM_MODEL || 'gemini-3.5-flash-lite').trim();
+
+  const prompt = [
+    'Map supplier spreadsheet headers to canonical keys: sku, name, price.',
+    'Return ONLY a JSON object with exact keys {"sku":"...","name":"...","price":"..."} using header names from the list.',
+    `Headers: ${JSON.stringify(headers)}`,
+    `Sample rows: ${JSON.stringify(sampleRows.slice(0, 3))}`,
+  ].join('\n');
+
+  const res = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      messages: [{ role: 'user', content: prompt }],
+    }),
+  });
+
+  const text = await res.text();
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${text}`);
+
+  const parsed = JSON.parse(text);
+  const content = parsed?.choices?.[0]?.message?.content || '';
+  const match = content.match(/\{[\s\S]*\}/);
+  if (!match) throw new Error(`Invalid LLM JSON: ${content}`);
+
+  const map = JSON.parse(match[0]);
+  for (const k of ['sku', 'name', 'price']) {
+    if (!headers.includes(map[k])) {
+      throw new Error(`Mapped column "${map[k]}" not in headers`);
+    }
+  }
+  return { mapping: map, source: `llm (${model})` };
+}
+
+function writeWorkbook(outPath, sheets) {
+  const wb = XLSX.utils.book_new();
+  for (const [name, rows] of Object.entries(sheets)) {
+    const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{}]);
+    XLSX.utils.book_append_sheet(wb, ws, name);
+  }
+  XLSX.writeFile(wb, outPath);
+}
+
+async function main() {
+  loadDotEnv('.env');
+  const args = parseArgs(process.argv);
+
+  const catalogData = readSheetRows(args.catalog);
+  const supplierData = readSheetRows(args.supplier, args.sheet);
+
+  console.log(`Catalog sheet: "${catalogData.sheetName}" (header row ${catalogData.headerRowIndex})`);
+  console.log(`Supplier sheet: "${supplierData.sheetName}" (header row ${supplierData.headerRowIndex})`);
+
+  const catalogMap = heuristicMap(catalogData.headers);
+  let supplierMapping = heuristicMap(supplierData.headers);
+  let mappingSource = 'heuristic (fallback)';
+
+  try {
+    const llmRes = await mapColumnsWithLlm(supplierData.headers, supplierData.rows);
+    supplierMapping = llmRes.mapping;
+    mappingSource = llmRes.source;
+  } catch (err) {
+    console.error(`LLM mapping failed (${err.message}), falling back to heuristic.`);
+  }
+
+  console.log(`Supplier mapping (${mappingSource}):`, supplierMapping);
+
+  const catalogBySku = new Map();
+  for (const row of catalogData.rows) {
+    const sku = normalizeSku(row[catalogMap.sku]);
+    if (!sku) continue;
+    catalogBySku.set(sku, {
+      sku,
+      name: String(row[catalogMap.name] ?? '').trim(),
+      price: parsePrice(row[catalogMap.price]),
+    });
+  }
+
+  const seenSkus = new Set();
+  let duplicatesRemoved = 0;
+  const normalized = [];
+  const unmatched = [];
+  const priceChanges = [];
+  let noisyChangesIgnored = 0;
+  const matchedCatalogSkus = new Set();
+
+  for (const row of supplierData.rows) {
+    const sku = normalizeSku(row[supplierMapping.sku]);
+    if (!sku) continue;
+    if (seenSkus.has(sku)) {
+      duplicatesRemoved++;
+      continue;
+    }
+    seenSkus.add(sku);
+
+    const name = String(row[supplierMapping.name] ?? '').trim();
+    const supplierPrice = parsePrice(row[supplierMapping.price]);
+    const catItem = catalogBySku.get(sku);
+
+    if (!catItem) {
+      unmatched.push({ sku, name, supplier_price: supplierPrice ?? '' });
+      continue;
+    }
+
+    matchedCatalogSkus.add(sku);
+    const catalogPrice = catItem.price;
+    let diffPct = null;
+    if (catalogPrice && catalogPrice > 0 && supplierPrice != null) {
+      diffPct = ((supplierPrice - catalogPrice) / catalogPrice) * 100;
+    }
+
+    normalized.push({
+      sku,
+      catalog_name: catItem.name,
+      supplier_name: name,
+      catalog_price: catalogPrice ?? '',
+      supplier_price: supplierPrice ?? '',
+      diff_pct: diffPct == null ? '' : Number(diffPct.toFixed(2)),
+    });
+
+    if (diffPct != null) {
+      if (Math.abs(diffPct) >= args.minDiffPct) {
+        priceChanges.push({
+          sku,
+          name: name || catItem.name,
+          catalog_price: catalogPrice ?? '',
+          supplier_price: supplierPrice ?? '',
+          diff_pct: Number(diffPct.toFixed(2)),
+        });
+      } else {
+        noisyChangesIgnored++;
+      }
+    }
+  }
+
+  const missingInSupplier = [];
+  for (const [sku, catItem] of catalogBySku.entries()) {
+    if (!matchedCatalogSkus.has(sku)) {
+      missingInSupplier.push({
+        sku,
+        name: catItem.name,
+        catalog_price: catItem.price ?? '',
+      });
+    }
+  }
+
+  const outAbs = path.resolve(args.out);
+  writeWorkbook(outAbs, {
+    Normalized: normalized,
+    Price_Changes: priceChanges,
+    Unmatched: unmatched,
+    Missing_In_Supplier: missingInSupplier,
+  });
+
+  console.log(`Duplicates removed: ${duplicatesRemoved}`);
+  console.log(`Price changes: ${priceChanges.length} (min diff: ${args.minDiffPct}%)`);
+  console.log(`Noisy changes ignored: ${noisyChangesIgnored}`);
+  console.log(`Unmatched items: ${unmatched.length}`);
+  console.log(`Missing in supplier: ${missingInSupplier.length}`);
+  console.log(`Output written: ${outAbs}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
