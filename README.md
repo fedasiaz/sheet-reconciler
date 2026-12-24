@@ -44,11 +44,13 @@ node reconcile.js --catalog catalog.csv --supplier supplier_dirty.csv --out resu
 | `--out` | `result.xlsx` | Output Excel workbook path |
 | `--sheet` | auto (highest-scoring sheet) | Prefer a specific sheet name in the supplier workbook |
 | `--all-sheets` | `false` | Merge rows across supplier sheets with per-sheet column mapping and sheet provenance |
+| `--price-col` | auto | Explicit supplier price column name (with fallback if empty) |
+| `--no-fallback-price` | `false` | Disable fallback to secondary price columns when primary price is missing |
 | `--min-diff-pct` | `15` | Minimum absolute percentage delta required to list in `Price_Changes` |
 
 ## Output Workbook
 
-- **`Normalized`**: matched items with catalog/supplier names, prices, and `diff_pct`.
+- **`Normalized`**: matched items with catalog/supplier names, prices, `price_source`, and `diff_pct`.
 - **`Price_Changes`**: matched items where `abs(diff_pct) >= --min-diff-pct`.
 - **`Unmatched`**: supplier SKUs not found in the catalog.
 - **`Missing_In_Supplier`**: catalog SKUs absent from the supplier file.
