@@ -37,6 +37,7 @@ function parseArgs(argv) {
     supplier: 'supplier_dirty.csv',
     out: 'result.xlsx',
     sheet: '',
+    allSheets: false,
     minDiffPct: 15,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -46,6 +47,7 @@ function parseArgs(argv) {
     else if (a === '--supplier' && next) { args.supplier = next; i++; }
     else if (a === '--out' && next) { args.out = next; i++; }
     else if (a === '--sheet' && next) { args.sheet = next; i++; }
+    else if (a === '--all-sheets') { args.allSheets = true; }
     else if (a === '--min-diff-pct' && next) { args.minDiffPct = Number(next) || 0; i++; }
   }
   return args;
@@ -63,7 +65,6 @@ function parsePrice(raw) {
 
   if (!s) return null;
 
-  // Keep only digits, separators, and minus
   s = s.replace(/[^0-9.,-]/g, '');
   if (!s || s === '-' || s === '.' || s === ',') return null;
 
@@ -107,52 +108,75 @@ function scoreHeaderRow(row) {
   return score;
 }
 
-function readSheetRows(filePath, preferredSheet = '') {
+function parseSingleWorksheet(ws, name) {
+  const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+  const scanLimit = Math.min(matrix.length, 25);
+
+  let headerIdx = 0;
+  let bestRowScore = -1;
+  for (let i = 0; i < scanLimit; i++) {
+    const sc = scoreHeaderRow(matrix[i]);
+    if (sc > bestRowScore) {
+      bestRowScore = sc;
+      headerIdx = i;
+    }
+  }
+
+  const headers = (matrix[headerIdx] || []).map((h, idx) => String(h || `col_${idx}`).trim());
+  const dataRows = [];
+  for (let r = headerIdx + 1; r < matrix.length; r++) {
+    const rowArr = matrix[r];
+    if (!rowArr.some((v) => String(v ?? '').trim() !== '')) continue;
+    const obj = {};
+    headers.forEach((h, c) => { obj[h] = rowArr[c] ?? ''; });
+    dataRows.push(obj);
+  }
+
+  return {
+    sheetName: name,
+    headerRowIndex: headerIdx,
+    headers,
+    rows: dataRows,
+    score: bestRowScore + Math.min(dataRows.length, 50) * 0.1,
+  };
+}
+
+function readSheetRows(filePath, preferredSheet = '', allSheets = false) {
   const wb = XLSX.readFile(filePath, { raw: false });
   const sheetNames = preferredSheet && wb.SheetNames.includes(preferredSheet)
     ? [preferredSheet]
     : wb.SheetNames;
 
-  let best = { sheetName: sheetNames[0], headerRowIndex: 0, headers: [], rows: [], score: -1 };
+  const parsedSheets = sheetNames.map((name) => parseSingleWorksheet(wb.Sheets[name], name));
 
-  for (const name of sheetNames) {
-    const ws = wb.Sheets[name];
-    const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-    const scanLimit = Math.min(matrix.length, 25);
+  if (allSheets && parsedSheets.length > 1) {
+    const headerSet = new Set();
+    const mergedRows = [];
+    const details = [];
 
-    let headerIdx = 0;
-    let bestRowScore = -1;
-    for (let i = 0; i < scanLimit; i++) {
-      const sc = scoreHeaderRow(matrix[i]);
-      if (sc > bestRowScore) {
-        bestRowScore = sc;
-        headerIdx = i;
+    for (const s of parsedSheets) {
+      s.headers.forEach((h) => headerSet.add(h));
+      details.push(`${s.sheetName}@row${s.headerRowIndex}(${s.rows.length})`);
+      for (const row of s.rows) {
+        mergedRows.push(row);
       }
     }
 
-    const headers = matrix[headerIdx].map((h, idx) => String(h || `col_${idx}`).trim());
-    const dataRows = [];
-    for (let r = headerIdx + 1; r < matrix.length; r++) {
-      const rowArr = matrix[r];
-      if (!rowArr.some((v) => String(v ?? '').trim() !== '')) continue;
-      const obj = {};
-      headers.forEach((h, c) => { obj[h] = rowArr[c] ?? ''; });
-      dataRows.push(obj);
-    }
-
-    const totalScore = bestRowScore + Math.min(dataRows.length, 50) * 0.1;
-    if (totalScore > best.score) {
-      best = {
-        sheetName: name,
-        headerRowIndex: headerIdx,
-        headers,
-        rows: dataRows,
-        score: totalScore,
-      };
-    }
+    return {
+      sheetName: details.join(', '),
+      headerRowIndex: parsedSheets[0].headerRowIndex,
+      headers: [...headerSet],
+      rows: mergedRows,
+      sheetsCount: parsedSheets.length,
+    };
   }
 
-  return best;
+  let best = parsedSheets[0] || { sheetName: '', headerRowIndex: 0, headers: [], rows: [], score: -1 };
+  for (const s of parsedSheets) {
+    if (s.score > best.score) best = s;
+  }
+
+  return { ...best, sheetsCount: parsedSheets.length };
 }
 
 function heuristicMap(headers) {
@@ -225,10 +249,10 @@ async function main() {
   const args = parseArgs(process.argv);
 
   const catalogData = readSheetRows(args.catalog);
-  const supplierData = readSheetRows(args.supplier, args.sheet);
+  const supplierData = readSheetRows(args.supplier, args.sheet, args.allSheets);
 
-  console.log(`Catalog sheet: "${catalogData.sheetName}" (header row ${catalogData.headerRowIndex})`);
-  console.log(`Supplier sheet: "${supplierData.sheetName}" (header row ${supplierData.headerRowIndex})`);
+  console.log(`Catalog sheet: "${catalogData.sheetName}" (header row ${catalogData.headerRowIndex}, rows: ${catalogData.rows.length})`);
+  console.log(`Supplier sheet: "${supplierData.sheetName}" (rows: ${supplierData.rows.length})`);
 
   const catalogMap = heuristicMap(catalogData.headers);
   let supplierMapping = heuristicMap(supplierData.headers);
@@ -257,6 +281,7 @@ async function main() {
 
   const seenSkus = new Set();
   let duplicatesRemoved = 0;
+  let invalidSupplierPrices = 0;
   const normalized = [];
   const unmatched = [];
   const priceChanges = [];
@@ -274,6 +299,8 @@ async function main() {
 
     const name = String(row[supplierMapping.name] ?? '').trim();
     const supplierPrice = parsePrice(row[supplierMapping.price]);
+    if (supplierPrice == null) invalidSupplierPrices++;
+
     const catItem = catalogBySku.get(sku);
 
     if (!catItem) {
@@ -332,6 +359,7 @@ async function main() {
   });
 
   console.log(`Duplicates removed: ${duplicatesRemoved}`);
+  console.log(`Invalid/missing supplier prices: ${invalidSupplierPrices}`);
   console.log(`Price changes: ${priceChanges.length} (min diff: ${args.minDiffPct}%)`);
   console.log(`Noisy changes ignored: ${noisyChangesIgnored}`);
   console.log(`Unmatched items: ${unmatched.length}`);
