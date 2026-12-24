@@ -38,6 +38,8 @@ function parseArgs(argv) {
     out: 'result.xlsx',
     sheet: '',
     allSheets: false,
+    priceCol: '',
+    noFallbackPrice: false,
     minDiffPct: 15,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -48,6 +50,8 @@ function parseArgs(argv) {
     else if (a === '--out' && next) { args.out = next; i++; }
     else if (a === '--sheet' && next) { args.sheet = next; i++; }
     else if (a === '--all-sheets') { args.allSheets = true; }
+    else if (a === '--price-col' && next) { args.priceCol = next; i++; }
+    else if (a === '--no-fallback-price') { args.noFallbackPrice = true; }
     else if (a === '--min-diff-pct' && next) { args.minDiffPct = Number(next) || 0; i++; }
   }
   return args;
@@ -155,7 +159,7 @@ function readWorkbookSmart(filePath) {
     const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     return XLSX.read(text, { type: 'string', raw: false });
   }
-  return XLSX.readFile(filePath, { raw: false });
+  return XLSX.read(filePath, { raw: false });
 }
 
 function parseSingleWorksheet(ws, name) {
@@ -238,6 +242,17 @@ function heuristicMap(headers) {
   };
 }
 
+function findPriceCandidates(headers, primaryCol) {
+  const hints = ['price', 'cost', 'цена', 'amount', 'usd', 'rub', 'eur'];
+  const candidates = headers.filter((h) => hints.some((k) => h.toLowerCase().includes(k)));
+  const ordered = [];
+  if (primaryCol && headers.includes(primaryCol)) ordered.push(primaryCol);
+  for (const c of candidates) {
+    if (!ordered.includes(c)) ordered.push(c);
+  }
+  return ordered;
+}
+
 async function mapColumnsWithLlm(headers, sampleRows) {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.LLM_API_KEY || '').trim();
   if (!apiKey) throw new Error('Missing GEMINI_API_KEY / LLM_API_KEY');
@@ -284,8 +299,8 @@ async function mapColumnsWithLlm(headers, sampleRows) {
   return { mapping: map, source: `llm (${model})` };
 }
 
-async function resolveSheetMapping(sheet, cache) {
-  const key = JSON.stringify(sheet.headers);
+async function resolveSheetMapping(sheet, cache, explicitPriceCol = '') {
+  const key = `${explicitPriceCol}::${JSON.stringify(sheet.headers)}`;
   if (cache.has(key)) return cache.get(key);
 
   let mapping = heuristicMap(sheet.headers);
@@ -299,9 +314,38 @@ async function resolveSheetMapping(sheet, cache) {
     console.error(`LLM mapping failed for "${sheet.sheetName}" (${err.message}), falling back to heuristic.`);
   }
 
+  if (explicitPriceCol) {
+    const matchedHeader = sheet.headers.find(
+      (h) => h.toLowerCase() === explicitPriceCol.toLowerCase()
+    );
+    if (matchedHeader) {
+      mapping = { ...mapping, price: matchedHeader };
+      source = `${source} + --price-col`;
+    } else {
+      console.error(`Warning: --price-col "${explicitPriceCol}" not found on sheet "${sheet.sheetName}", keeping "${mapping.price}".`);
+    }
+  }
+
   const entry = { mapping, source };
   cache.set(key, entry);
   return entry;
+}
+
+function resolveRowPrice(row, primaryCol, candidates, allowFallback) {
+  const primaryVal = parsePrice(row[primaryCol]);
+  if (primaryVal != null) {
+    return { price: primaryVal, source: primaryCol, usedFallback: false };
+  }
+  if (allowFallback) {
+    for (const col of candidates) {
+      if (col === primaryCol) continue;
+      const val = parsePrice(row[col]);
+      if (val != null) {
+        return { price: val, source: `${col} (fallback)`, usedFallback: true };
+      }
+    }
+  }
+  return { price: null, source: primaryCol, usedFallback: false };
 }
 
 function writeWorkbook(outPath, sheets) {
@@ -329,15 +373,20 @@ async function main() {
   const normalizedSupplierRows = [];
 
   for (const sheet of supplierWb.sheets) {
-    const { mapping, source } = await resolveSheetMapping(sheet, mappingCache);
+    const { mapping, source } = await resolveSheetMapping(sheet, mappingCache, args.priceCol);
     console.log(`Supplier mapping [${sheet.sheetName}] (${source}):`, mapping);
 
+    const candidates = findPriceCandidates(sheet.headers, mapping.price);
+
     for (const row of sheet.rows) {
+      const resolved = resolveRowPrice(row, mapping.price, candidates, !args.noFallbackPrice);
       normalizedSupplierRows.push({
         sheet: sheet.sheetName,
         rawSku: String(row[mapping.sku] ?? '').trim(),
         name: String(row[mapping.name] ?? '').trim(),
-        rawPrice: row[mapping.price],
+        price: resolved.price,
+        priceSource: resolved.source,
+        usedFallback: resolved.usedFallback,
       });
     }
   }
@@ -364,6 +413,7 @@ async function main() {
   const seenSkus = new Set();
   let duplicatesRemoved = 0;
   let invalidSupplierPrices = 0;
+  let fallbackPricesUsed = 0;
   const normalized = [];
   const unmatched = [];
   const priceChanges = [];
@@ -383,13 +433,20 @@ async function main() {
     }
     seenSkus.add(sku);
 
-    const supplierPrice = parsePrice(row.rawPrice);
+    const supplierPrice = row.price;
     if (supplierPrice == null) invalidSupplierPrices++;
+    if (row.usedFallback) fallbackPricesUsed++;
 
     const catItem = catalogBySku.get(sku);
 
     if (!catItem) {
-      unmatched.push({ sku, name: row.name, supplier_price: supplierPrice ?? '', sheet: row.sheet });
+      unmatched.push({
+        sku,
+        name: row.name,
+        supplier_price: supplierPrice ?? '',
+        price_source: row.priceSource,
+        sheet: row.sheet,
+      });
       continue;
     }
 
@@ -406,6 +463,7 @@ async function main() {
       supplier_name: row.name,
       catalog_price: catalogPrice ?? '',
       supplier_price: supplierPrice ?? '',
+      price_source: row.priceSource,
       diff_pct: diffPct == null ? '' : Number(diffPct.toFixed(2)),
       sheet: row.sheet,
     });
@@ -417,6 +475,7 @@ async function main() {
           name: row.name || catItem.name,
           catalog_price: catalogPrice ?? '',
           supplier_price: supplierPrice ?? '',
+          price_source: row.priceSource,
           diff_pct: Number(diffPct.toFixed(2)),
           sheet: row.sheet,
         });
@@ -448,6 +507,7 @@ async function main() {
   console.log(`Summary rows skipped: ${summaryRowsSkipped}`);
   console.log(`Duplicates removed: ${duplicatesRemoved}`);
   console.log(`Invalid/missing supplier prices: ${invalidSupplierPrices}`);
+  console.log(`Fallback prices used: ${fallbackPricesUsed}`);
   console.log(`Price changes: ${priceChanges.length} (min diff: ${args.minDiffPct}%)`);
   console.log(`Noisy changes ignored: ${noisyChangesIgnored}`);
   console.log(`Unmatched items: ${unmatched.length}`);
