@@ -196,7 +196,7 @@ function parseSingleWorksheet(ws, name) {
   };
 }
 
-function readSheetRows(filePath, preferredSheet = '', allSheets = false) {
+function readWorkbookSheets(filePath, preferredSheet = '', allSheets = false) {
   const wb = readWorkbookSmart(filePath);
   const sheetNames = preferredSheet && wb.SheetNames.includes(preferredSheet)
     ? [preferredSheet]
@@ -204,25 +204,14 @@ function readSheetRows(filePath, preferredSheet = '', allSheets = false) {
 
   const parsedSheets = sheetNames.map((name) => parseSingleWorksheet(wb.Sheets[name], name));
 
-  if (allSheets && parsedSheets.length > 1) {
-    const headerSet = new Set();
-    const mergedRows = [];
-    const details = [];
-
-    for (const s of parsedSheets) {
-      s.headers.forEach((h) => headerSet.add(h));
-      details.push(`${s.sheetName}@row${s.headerRowIndex}(${s.rows.length})`);
-      for (const row of s.rows) {
-        mergedRows.push(row);
-      }
-    }
-
+  if (allSheets) {
     return {
-      sheetName: details.join(', '),
-      headerRowIndex: parsedSheets[0].headerRowIndex,
-      headers: [...headerSet],
-      rows: mergedRows,
-      sheetsCount: parsedSheets.length,
+      mode: 'all',
+      sheets: parsedSheets,
+      label: parsedSheets
+        .map((s) => `${s.sheetName}@row${s.headerRowIndex}(${s.rows.length})`)
+        .join(', '),
+      totalRows: parsedSheets.reduce((acc, s) => acc + s.rows.length, 0),
     };
   }
 
@@ -231,7 +220,12 @@ function readSheetRows(filePath, preferredSheet = '', allSheets = false) {
     if (s.score > best.score) best = s;
   }
 
-  return { ...best, sheetsCount: parsedSheets.length };
+  return {
+    mode: 'single',
+    sheets: [best],
+    label: best.sheetName,
+    totalRows: best.rows.length,
+  };
 }
 
 function heuristicMap(headers) {
@@ -290,6 +284,26 @@ async function mapColumnsWithLlm(headers, sampleRows) {
   return { mapping: map, source: `llm (${model})` };
 }
 
+async function resolveSheetMapping(sheet, cache) {
+  const key = JSON.stringify(sheet.headers);
+  if (cache.has(key)) return cache.get(key);
+
+  let mapping = heuristicMap(sheet.headers);
+  let source = 'heuristic (fallback)';
+
+  try {
+    const llmRes = await mapColumnsWithLlm(sheet.headers, sheet.rows);
+    mapping = llmRes.mapping;
+    source = llmRes.source;
+  } catch (err) {
+    console.error(`LLM mapping failed for "${sheet.sheetName}" (${err.message}), falling back to heuristic.`);
+  }
+
+  const entry = { mapping, source };
+  cache.set(key, entry);
+  return entry;
+}
+
 function writeWorkbook(outPath, sheets) {
   const wb = XLSX.utils.book_new();
   for (const [name, rows] of Object.entries(sheets)) {
@@ -303,30 +317,35 @@ async function main() {
   loadDotEnv('.env');
   const args = parseArgs(process.argv);
 
-  const catalogData = readSheetRows(args.catalog);
-  const supplierData = readSheetRows(args.supplier, args.sheet, args.allSheets);
+  const catalogWb = readWorkbookSheets(args.catalog);
+  const supplierWb = readWorkbookSheets(args.supplier, args.sheet, args.allSheets);
 
-  console.log(`Catalog sheet: "${catalogData.sheetName}" (header row ${catalogData.headerRowIndex}, rows: ${catalogData.rows.length})`);
-  console.log(`Supplier sheet: "${supplierData.sheetName}" (rows: ${supplierData.rows.length})`);
+  const catalogSheet = catalogWb.sheets[0];
+  console.log(`Catalog sheet: "${catalogSheet.sheetName}" (header row ${catalogSheet.headerRowIndex}, rows: ${catalogSheet.rows.length})`);
+  console.log(`Supplier sheet: "${supplierWb.label}" (rows: ${supplierWb.totalRows})`);
 
-  const catalogMap = heuristicMap(catalogData.headers);
-  let supplierMapping = heuristicMap(supplierData.headers);
-  let mappingSource = 'heuristic (fallback)';
+  const catalogMap = heuristicMap(catalogSheet.headers);
+  const mappingCache = new Map();
+  const normalizedSupplierRows = [];
 
-  try {
-    const llmRes = await mapColumnsWithLlm(supplierData.headers, supplierData.rows);
-    supplierMapping = llmRes.mapping;
-    mappingSource = llmRes.source;
-  } catch (err) {
-    console.error(`LLM mapping failed (${err.message}), falling back to heuristic.`);
+  for (const sheet of supplierWb.sheets) {
+    const { mapping, source } = await resolveSheetMapping(sheet, mappingCache);
+    console.log(`Supplier mapping [${sheet.sheetName}] (${source}):`, mapping);
+
+    for (const row of sheet.rows) {
+      normalizedSupplierRows.push({
+        sheet: sheet.sheetName,
+        rawSku: String(row[mapping.sku] ?? '').trim(),
+        name: String(row[mapping.name] ?? '').trim(),
+        rawPrice: row[mapping.price],
+      });
+    }
   }
-
-  console.log(`Supplier mapping (${mappingSource}):`, supplierMapping);
 
   const catalogBySku = new Map();
   let summaryRowsSkipped = 0;
 
-  for (const row of catalogData.rows) {
+  for (const row of catalogSheet.rows) {
     const rawSku = String(row[catalogMap.sku] ?? '').trim();
     const name = String(row[catalogMap.name] ?? '').trim();
     if (isSummaryRow(rawSku, name)) {
@@ -351,14 +370,12 @@ async function main() {
   let noisyChangesIgnored = 0;
   const matchedCatalogSkus = new Set();
 
-  for (const row of supplierData.rows) {
-    const rawSku = String(row[supplierMapping.sku] ?? '').trim();
-    const name = String(row[supplierMapping.name] ?? '').trim();
-    if (isSummaryRow(rawSku, name)) {
+  for (const row of normalizedSupplierRows) {
+    if (isSummaryRow(row.rawSku, row.name)) {
       summaryRowsSkipped++;
       continue;
     }
-    const sku = normalizeSku(rawSku);
+    const sku = normalizeSku(row.rawSku);
     if (!sku) continue;
     if (seenSkus.has(sku)) {
       duplicatesRemoved++;
@@ -366,13 +383,13 @@ async function main() {
     }
     seenSkus.add(sku);
 
-    const supplierPrice = parsePrice(row[supplierMapping.price]);
+    const supplierPrice = parsePrice(row.rawPrice);
     if (supplierPrice == null) invalidSupplierPrices++;
 
     const catItem = catalogBySku.get(sku);
 
     if (!catItem) {
-      unmatched.push({ sku, name, supplier_price: supplierPrice ?? '' });
+      unmatched.push({ sku, name: row.name, supplier_price: supplierPrice ?? '', sheet: row.sheet });
       continue;
     }
 
@@ -386,20 +403,22 @@ async function main() {
     normalized.push({
       sku,
       catalog_name: catItem.name,
-      supplier_name: name,
+      supplier_name: row.name,
       catalog_price: catalogPrice ?? '',
       supplier_price: supplierPrice ?? '',
       diff_pct: diffPct == null ? '' : Number(diffPct.toFixed(2)),
+      sheet: row.sheet,
     });
 
     if (diffPct != null) {
       if (Math.abs(diffPct) >= args.minDiffPct) {
         priceChanges.push({
           sku,
-          name: name || catItem.name,
+          name: row.name || catItem.name,
           catalog_price: catalogPrice ?? '',
           supplier_price: supplierPrice ?? '',
           diff_pct: Number(diffPct.toFixed(2)),
+          sheet: row.sheet,
         });
       } else {
         noisyChangesIgnored++;
