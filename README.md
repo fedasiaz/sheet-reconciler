@@ -1,4 +1,4 @@
-node -e "import('fs').then(f=>f.writeFileSync('README.md', String.raw`# sheet-reconciler
+# sheet-reconciler
 
 CLI utility to clean, normalize, and reconcile dirty CSV/XLSX product catalogs against supplier price lists.
 
@@ -20,4 +20,3 @@ node reconcile.js --catalog catalog.csv --supplier supplier_dirty.csv --out resu
 2. Price_Changes — items exceeding --min-diff-pct
 3. Unmatched — supplier rows not found in catalog
 4. Missing_In_Supplier — catalog items absent in supplier list
-` + '\n','utf8'))"
