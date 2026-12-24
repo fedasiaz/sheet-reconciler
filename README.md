@@ -43,7 +43,7 @@ node reconcile.js --catalog catalog.csv --supplier supplier_dirty.csv --out resu
 | `--supplier` | `supplier_dirty.csv` | Supplier price list (`CSV` or `XLSX`) |
 | `--out` | `result.xlsx` | Output Excel workbook path |
 | `--sheet` | auto (highest-scoring sheet) | Prefer a specific sheet name in the supplier workbook |
-| `--all-sheets` | `false` | Merge rows across supplier sheets (best when sheets share the same header structure) |
+| `--all-sheets` | `false` | Merge rows across supplier sheets with per-sheet column mapping and sheet provenance |
 | `--min-diff-pct` | `15` | Minimum absolute percentage delta required to list in `Price_Changes` |
 
 ## Output Workbook
@@ -53,6 +53,3 @@ node reconcile.js --catalog catalog.csv --supplier supplier_dirty.csv --out resu
 - **`Unmatched`**: supplier SKUs not found in the catalog.
 - **`Missing_In_Supplier`**: catalog SKUs absent from the supplier file.
 
-## Known Limitations
-
-- **`--all-sheets` with heterogeneous headers**: merging multi-sheet workbooks where tabs have different column names (for example, `Vendor SKU` on tab 1 and `Артикул` on tab 2) is not yet normalized per sheet before unioning. Per-sheet canonical normalization is planned for `v0.5.0`.
